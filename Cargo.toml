@@ -1,0 +1,25 @@
+[package]
+name = "rosh"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+flate2 = "1"
+flume = "0.12"
+gpui = "0.2.2"
+# A copy of gpui-terminal 0.1.0 with fixes of our own; see vendor/README.md.
+gpui-terminal = { path = "vendor/gpui-terminal" }
+parking_lot = "0.12"
+portable-pty = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Compile the Metal shaders when the program starts, so that a build needs
+# only the Xcode command line tools and not the full Xcode.
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+
+# Puts the icon and the version details into rosh.exe (see build.rs).
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
