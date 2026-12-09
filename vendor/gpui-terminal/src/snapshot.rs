@@ -100,11 +100,15 @@ pub fn ansi_snapshot<T: EventListener>(term: &Term<T>) -> String {
             if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                 continue; // the second half of the character before it
             }
-            if style(cell) != current {
-                current = style(cell);
+            // A cell of a picture (see `crate::graphics`) would come back
+            // as a strange character in strange colours: leave it empty.
+            let picture = crate::graphics::marker_of(cell).is_some();
+            let (c, look) = if picture { (' ', DEFAULT) } else { (cell.c, style(cell)) };
+            if look != current {
+                current = look;
                 select(&mut out, current);
             }
-            out.push(if cell.c == '\0' { ' ' } else { cell.c });
+            out.push(if c == '\0' { ' ' } else { c });
         }
     }
 

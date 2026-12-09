@@ -70,12 +70,12 @@
 //!
 //!         // 5. Create resize callback to sync PTY dimensions
 //!         let pty_for_resize = pty_master.clone();
-//!         let resize_callback = move |cols: usize, rows: usize| {
+//!         let resize_callback = move |cols: usize, rows: usize, pixel_width: u16, pixel_height: u16| {
 //!             let _ = pty_for_resize.lock().resize(PtySize {
 //!                 cols: cols as u16,
 //!                 rows: rows as u16,
-//!                 pixel_width: 0,
-//!                 pixel_height: 0,
+//!                 pixel_width,
+//!                 pixel_height,
 //!             });
 //!         };
 //!
@@ -218,13 +218,13 @@
 //! dimensions change (e.g., when the window is resized):
 //!
 //! ```ignore
-//! terminal.with_resize_callback(move |cols, rows| {
+//! terminal.with_resize_callback(move |cols, rows, pixel_width, pixel_height| {
 //!     // Notify your PTY about the new size
 //!     pty.lock().resize(PtySize {
 //!         cols: cols as u16,
 //!         rows: rows as u16,
-//!         pixel_width: 0,
-//!         pixel_height: 0,
+//!         pixel_width,
+//!         pixel_height,
 //!     }).ok();
 //! })
 //! ```
@@ -342,6 +342,7 @@ pub mod clipboard;
 pub mod colors;
 pub mod event;
 pub mod fx;
+pub mod graphics;
 pub mod input;
 pub mod mouse;
 pub mod render;

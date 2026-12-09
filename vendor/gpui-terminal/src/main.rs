@@ -142,12 +142,12 @@ fn main() -> Result<()> {
 
             // Create resize callback that notifies the PTY
             let pty_for_resize = pty_master_clone.clone();
-            let resize_callback = move |cols: usize, rows: usize| {
+            let resize_callback = move |cols: usize, rows: usize, pixel_width: u16, pixel_height: u16| {
                 if let Err(e) = pty_for_resize.lock().resize(PtySize {
                     cols: cols as u16,
                     rows: rows as u16,
-                    pixel_width: 0,
-                    pixel_height: 0,
+                    pixel_width,
+                    pixel_height,
                 }) {
                     eprintln!("Failed to resize PTY: {}", e);
                 }

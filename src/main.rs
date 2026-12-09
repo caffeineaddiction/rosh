@@ -246,7 +246,7 @@ impl Rosh {
         reader: impl std::io::Read + Send + 'static,
         writer: impl std::io::Write + Send + 'static,
         config: TerminalConfig,
-        on_resize: impl Fn(usize, usize) + Send + Sync + 'static,
+        on_resize: impl Fn(usize, usize, u16, u16) + Send + Sync + 'static,
         tab: impl FnOnce(Entity<TerminalView>, Rc<RefCell<String>>) -> Tab,
         cx: &mut Context<Self>,
     ) {
@@ -287,12 +287,14 @@ impl Rosh {
         let reader = record::Tee { inner: reader, recorder: recorder.clone() };
 
         let resize_recorder = recorder.clone();
-        let on_resize = move |cols: usize, rows: usize| {
+        // The size in pixels is for programs that show pictures: they work
+        // out the size of a cell from it.
+        let on_resize = move |cols: usize, rows: usize, pixel_width: u16, pixel_height: u16| {
             if let Some(recorder) = resize_recorder.lock().unwrap().as_mut() {
                 let _ = recorder.resize(cols, rows);
             }
             if let Some(master) = master.lock().unwrap().as_ref() {
-                let _ = master.resize(PtySize { cols: cols as u16, rows: rows as u16, pixel_width: 0, pixel_height: 0 });
+                let _ = master.resize(PtySize { cols: cols as u16, rows: rows as u16, pixel_width, pixel_height });
             }
         };
         let config = terminal_config(&self.settings, None);
@@ -336,7 +338,7 @@ impl Rosh {
             // Nothing reads what is typed into a recording.
             std::io::sink(),
             config,
-            |_, _| {},
+            |_, _, _, _| {},
             |terminal, title| Tab {
                 id,
                 terminal,

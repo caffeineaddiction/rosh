@@ -35,7 +35,7 @@
 //! // In a GPUI window context:
 //! let terminal = cx.new(|cx| {
 //!     TerminalView::new(pty_writer, pty_reader, TerminalConfig::default(), cx)
-//!         .with_resize_callback(move |cols, rows| {
+//!         .with_resize_callback(move |cols, rows, _pixel_width, _pixel_height| {
 //!             // Notify PTY of new dimensions
 //!         })
 //!         .with_exit_callback(|_, cx| {
@@ -48,10 +48,11 @@
 //! ```
 
 use crate::colors::ColorPalette;
-use crate::event::{GpuiEventProxy, TerminalEvent};
+use crate::event::{GpuiEventProxy, SharedWindowSize, TerminalEvent};
 use crate::input::keystroke_to_bytes;
 use crate::archive::Archive;
 use crate::fx::{Effects, LineSnapshot};
+use crate::graphics::{Graphics, Piece, Scanner};
 use crate::scrollback::{self, Rows};
 use crate::selection::{self, Pos, Selection};
 use crate::render::TerminalRenderer;
@@ -224,16 +225,20 @@ impl Default for TerminalConfig {
 /// let pty = Arc::new(Mutex::new(pty_master));
 /// let pty_clone = pty.clone();
 ///
-/// terminal.with_resize_callback(move |cols, rows| {
+/// terminal.with_resize_callback(move |cols, rows, pixel_width, pixel_height| {
 ///     pty_clone.lock().resize(PtySize {
 ///         cols: cols as u16,
 ///         rows: rows as u16,
-///         pixel_width: 0,
-///         pixel_height: 0,
+///         pixel_width,
+///         pixel_height,
 ///     }).ok();
 /// });
 /// ```
-pub type ResizeCallback = Box<dyn Fn(usize, usize) + Send + Sync>;
+///
+/// The last two arguments are the size of the text area in device pixels.
+/// Programs that show pictures read it from the PTY to know how many
+/// pixels a cell has.
+pub type ResizeCallback = Box<dyn Fn(usize, usize, u16, u16) + Send + Sync>;
 
 /// Callback type for key event interception.
 ///
@@ -471,6 +476,17 @@ pub struct TerminalView {
     /// Text selected with the mouse (see [`crate::selection`]).
     selection: Option<Selection>,
 
+    /// The pictures (see [`crate::graphics`]). Shared with the paint
+    /// closure.
+    graphics: Rc<RefCell<Graphics>>,
+
+    /// Takes the commands for pictures out of the program's output.
+    scanner: Scanner,
+
+    /// The size that programs are told when they ask for the size of the
+    /// text area in pixels. The event proxy has the other end.
+    reported_size: SharedWindowSize,
+
     /// The left button went down while the program was tracking the mouse:
     /// its release is the program's too.
     mouse_reported: bool,
@@ -506,6 +522,8 @@ struct Layout {
     cell_height: Pixels,
     /// Width of the minimap, or of the plain scrollbar, on the right edge.
     minimap_width: Pixels,
+    /// Device pixels in one of the window's pixels.
+    scale: f32,
 }
 
 impl Layout {
@@ -589,6 +607,7 @@ impl TerminalView {
         // Create event proxy for alacritty. It shares the writer so that the
         // terminal can answer queries from the program.
         let event_proxy = GpuiEventProxy::new(event_tx).with_writer(stdin_writer.clone());
+        let reported_size = event_proxy.size();
 
         // Create terminal state
         let state = TerminalState::new(config.cols, config.rows, event_proxy);
@@ -626,9 +645,7 @@ impl TerminalView {
                         // Process bytes and notify the view
                         let result = this.update(cx, |view: &mut Self, cx: &mut Context<Self>| {
                             let before = view.cursor_line();
-                            let history_before = view.grid_history();
-                            view.state.process_bytes(&bytes);
-                            view.after_output(history_before);
+                            view.feed(&bytes);
                             let after = view.cursor_line();
                             view.effects.observe(&before, &after, bytes.len(), Instant::now());
                             cx.notify();
@@ -661,6 +678,9 @@ impl TerminalView {
             archive: Rc::new(RefCell::new(Archive::new(config.cols, config.scrollback))),
             scroll_offset: 0,
             selection: None,
+            graphics: Rc::new(RefCell::new(Graphics::new())),
+            scanner: Scanner::default(),
+            reported_size,
             mouse_reported: false,
             right_reported: false,
             config,
@@ -688,7 +708,7 @@ impl TerminalView {
     /// * `callback` - A function that will be called with (cols, rows) on resize
     pub fn with_resize_callback(
         mut self,
-        callback: impl Fn(usize, usize) + Send + Sync + 'static,
+        callback: impl Fn(usize, usize, u16, u16) + Send + Sync + 'static,
     ) -> Self {
         self.resize_callback = Some(Arc::new(Box::new(callback)));
         self
@@ -917,7 +937,13 @@ impl TerminalView {
             let mut cells = Vec::new();
             rows.read(row, &mut cells);
             let spacer = |flags: Flags| flags.contains(Flags::WIDE_CHAR_SPACER);
-            let chars = cells.iter().map(|cell| if spacer(cell.flags) { selection::SPACER } else { cell.c });
+            // The cells of a picture hold markers, not text.
+            let picture = |cell: &alacritty_terminal::term::cell::Cell| crate::graphics::marker_of(cell).is_some();
+            let chars = cells.iter().map(|cell| match cell {
+                cell if spacer(cell.flags) => selection::SPACER,
+                cell if picture(cell) => ' ',
+                cell => cell.c,
+            });
             (chars.collect(), rows.wraps(row))
         })
     }
@@ -1024,6 +1050,47 @@ impl TerminalView {
                 chars: (0..grid.columns()).map(|col| grid[line][Column(col)].c).collect(),
             }
         })
+    }
+
+    /// Takes a chunk of the program's output: text and escape sequences
+    /// for the terminal, and commands for pictures, which the terminal's
+    /// parser does not know (see [`crate::graphics`]).
+    fn feed(&mut self, bytes: &[u8]) {
+        // What a cell measures, for pictures that come with a size in
+        // pixels and for programs that ask.
+        if let Some(layout) = self.layout.get() {
+            let cell_width = f32::from(layout.cell_width) * layout.scale;
+            let cell_height = f32::from(layout.cell_height) * layout.scale;
+            self.graphics.borrow_mut().set_cell_size(cell_width, cell_height);
+            let (cols, rows) = self.state.with_term(|term| (term.columns(), term.screen_lines()));
+            *self.reported_size.lock() = alacritty_terminal::event::WindowSize {
+                num_lines: rows as u16,
+                num_cols: cols as u16,
+                cell_width: cell_width as u16,
+                cell_height: cell_height as u16,
+            };
+        }
+
+        let mut pieces = Vec::new();
+        self.scanner.feed(bytes, &mut pieces);
+        for piece in pieces {
+            // The scrollback is looked after piece by piece: a picture can
+            // scroll the screen by many lines.
+            let history_before = self.grid_history();
+            match piece {
+                Piece::Text(text) => self.state.process_bytes(text),
+                Piece::Esc => self.state.process_bytes(b"\x1b"),
+                Piece::Apc(sequence) => {
+                    let reply = self.graphics.borrow_mut().handle(&sequence, &mut self.state);
+                    if let Some(reply) = reply {
+                        let mut writer = self.stdin_writer.lock();
+                        let _ = writer.write_all(reply.as_bytes());
+                        let _ = writer.flush();
+                    }
+                }
+            }
+            self.after_output(history_before);
+        }
     }
 
     /// Lines of history in the terminal's grid, or `None` on the
@@ -1399,6 +1466,7 @@ impl Render for TerminalView {
         let padding = self.config.padding;
         let layout = self.layout.clone();
         let archive = self.archive.clone();
+        let graphics = self.graphics.clone();
         let scroll_offset = self.scroll_offset;
         let minimap = self.config.minimap;
         let size_lock = self.config.size_lock.clone();
@@ -1493,7 +1561,9 @@ impl Render for TerminalView {
                         if cols != current_cols || rows != current_rows {
                             // Notify the PTY about the resize
                             if let Some(ref callback) = resize_callback {
-                                callback(cols, rows);
+                                let scale = window.scale_factor();
+                                let pixels = |cells: usize, cell: f32| (cells as f32 * cell * scale).min(65535.0) as u16;
+                                callback(cols, rows, pixels(cols, cell_width_f32), pixels(rows, cell_height_f32));
                             }
                             term.resize(TermSize { cols, rows });
                         }
@@ -1506,6 +1576,7 @@ impl Render for TerminalView {
                             padding,
                             &term,
                             &archive,
+                            &mut graphics.borrow_mut(),
                             scroll_offset,
                             selected,
                             &effects,
@@ -1519,6 +1590,7 @@ impl Render for TerminalView {
                             cell_width: measured_renderer.cell_width,
                             cell_height: measured_renderer.cell_height,
                             minimap_width: px(if minimap { minimap_width } else { scrollbar::PLAIN_WIDTH }),
+                            scale: window.scale_factor(),
                         };
                         layout.set(Some(painted));
                         measured_renderer.paint_minimap(

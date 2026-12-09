@@ -84,7 +84,14 @@ pub struct GpuiEventProxy {
     /// Where the terminal's own replies go (cursor position reports, device
     /// attributes and so on): the input side of the PTY.
     writer: Option<PtyWriter>,
+
+    /// The size of the grid and of a cell, for programs that ask for the
+    /// size of the text area in pixels. The view keeps it up to date.
+    size: SharedWindowSize,
 }
+
+/// The size of the terminal as the view last painted it.
+pub type SharedWindowSize = std::sync::Arc<parking_lot::Mutex<alacritty_terminal::event::WindowSize>>;
 
 /// The input side of the PTY, shared between the view (keystrokes) and the
 /// event proxy (replies to queries from the program).
@@ -111,7 +118,13 @@ impl GpuiEventProxy {
     /// let proxy = GpuiEventProxy::new(tx);
     /// ```
     pub fn new(tx: Sender<TerminalEvent>) -> Self {
-        Self { tx, writer: None }
+        let size = alacritty_terminal::event::WindowSize { num_lines: 24, num_cols: 80, cell_width: 8, cell_height: 16 };
+        Self { tx, writer: None, size: std::sync::Arc::new(parking_lot::Mutex::new(size)) }
+    }
+
+    /// The size that is reported to programs; the view writes it here.
+    pub fn size(&self) -> SharedWindowSize {
+        self.size.clone()
     }
 
     /// Sends the terminal's replies to queries (`Event::PtyWrite`) to
@@ -173,8 +186,15 @@ impl EventListener for GpuiEventProxy {
             Event::ColorRequest(ref _index, ref _format) => {
                 // Color requests are not commonly used
             }
-            Event::TextAreaSizeRequest(ref _format) => {
-                // Text area size requests are handled internally
+            Event::TextAreaSizeRequest(format) => {
+                // `CSI 14 t`: programs that show pictures ask for it, to
+                // know how many pixels a cell has.
+                if let Some(writer) = &self.writer {
+                    let reply = format(*self.size.lock());
+                    let mut writer = writer.lock();
+                    let _ = writer.write_all(reply.as_bytes());
+                    let _ = writer.flush();
+                }
             }
             Event::CursorBlinkingChange => {
                 // Cursor blinking changes could be handled if needed

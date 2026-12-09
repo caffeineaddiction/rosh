@@ -30,5 +30,18 @@ A copy of [gpui-terminal](https://github.com/zortax/gpui-terminal) 0.1.0
   on a Mac. A program that
   tracks the mouse gets left clicks instead, unless Shift is held. Upstream
   has all of this as stubs.
+* Pictures, with the kitty graphics protocol (`src/graphics.rs`). The
+  commands are taken out of the output before alacritty's parser, which
+  drops them, and the cells a picture covers are marked so that it moves
+  with them. The terminal also answers `CSI 14 t` (the size of the text
+  area in pixels), and the resize callback gets that size for the PTY.
 * The character under the block cursor is drawn in the background colour
   instead of being hidden.
+
+## xattr
+
+A copy of [xattr](https://github.com/Stebalien/xattr) 0.2.3
+(MIT OR Apache-2.0), with one change: on Linux and Android `ENOATTR` is
+taken from `libc::ENODATA`. libc 0.2.190 removed `libc::ENOATTR` there, and
+the crate no longer compiles. gpui needs this version (through
+`zed-async-tar`, which asks for xattr 0.2), so `Cargo.toml` patches it in.

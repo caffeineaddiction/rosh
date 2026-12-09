@@ -35,6 +35,21 @@ at the size it was recorded at. Pauses longer than two seconds are cut to
 two. Space pauses, `+` and `-` change the speed, R starts again, Q closes
 the tab.
 
+## Pictures
+
+rosh shows pictures that programs send with the
+[kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/),
+the one `kitten icat`, chafa, timg and yazi speak. `tools/icat.py FILE.png`
+is a small sender of our own to try it with, and `tools/icat.py --query`
+tells whether the terminal answered.
+
+A picture belongs to the cells it covers: it scrolls with the text, stays
+in the scrollback and in a recording, and text written over it replaces it
+there. PNG, RGB and RGBA data are understood, sent in the escape sequence
+or as a file. Animation, Unicode placeholders and pictures under or over
+text are not. Programs that only look at `TERM` to decide do not see that
+rosh shows pictures; most ask the terminal.
+
 ## Menus
 
 File, Edit and View: in the bar at the top of the window on Windows and

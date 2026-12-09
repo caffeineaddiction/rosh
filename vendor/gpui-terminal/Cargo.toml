@@ -15,6 +15,10 @@ portable-pty = "0.9"
 ropey = "1"
 parking_lot = "0.12"
 flume = "0.12"
+# For pictures (src/graphics.rs). `image` is the version gpui uses: the
+# renderer takes its frames.
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [dependencies.arboard]
 version = "3"

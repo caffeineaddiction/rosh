@@ -68,14 +68,30 @@ use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::Color;
 use crate::archive::Archive;
 use crate::fx::CellFx;
+use crate::graphics::{self, Graphics};
 use crate::scrollback::Rows;
 use crate::selection::Range;
 use crate::scrollbar;
 use std::collections::HashMap;
 use gpui::{
-    App, Bounds, Edges, Font, FontFeatures, FontStyle, FontWeight, Hsla, Pixels, Point,
-    SharedString, Size, TextRun, UnderlineStyle, Window, px, quad, transparent_black,
+    App, Bounds, ContentMask, Corners, Edges, Font, FontFeatures, FontStyle, FontWeight, Hsla,
+    Pixels, Point, SharedString, Size, TextRun, UnderlineStyle, Window, px, quad,
+    transparent_black,
 };
+
+/// A block of cells that shows one part of a picture (see
+/// [`crate::graphics`]): `len` cells from column `col` in `lines` rows of
+/// the view from `top`. Its first cell is cell (`picture_row`,
+/// `picture_col`) of placement `key`.
+struct Strip {
+    key: u32,
+    top: usize,
+    lines: usize,
+    col: usize,
+    len: usize,
+    picture_row: usize,
+    picture_col: usize,
+}
 
 /// The tint over selected text, as 0xRRGGBBAA. It is the one wash uses.
 const SELECTION_COLOR: u32 = 0x78a0dc59;
@@ -459,6 +475,7 @@ impl TerminalRenderer {
         padding: Edges<Pixels>,
         term: &Term<GpuiEventProxy>,
         archive: &Archive,
+        graphics: &mut Graphics,
         scroll_offset: usize,
         selection: Option<Range>,
         effects: &HashMap<(i32, usize), CellFx>,
@@ -509,10 +526,67 @@ impl TerminalRenderer {
         let top_row = scroll.history - scroll.offset;
         let mut row_cells: Vec<Cell> = Vec::new();
 
+        // Textures of pictures that are gone.
+        for image in graphics.take_retired() {
+            let _ = window.drop_image(image);
+        }
+        let mut strips: Vec<Strip> = Vec::new();
+
         for line_idx in 0..num_lines {
             // The grid line this row is, if it is still in the grid. The
             // cursor and the text effects are on grid lines.
             let grid_line = rows.read(top_row + line_idx, &mut row_cells);
+
+            // The cells of pictures are noted for later, and painted as
+            // empty cells here.
+            let first_of_row = strips.len();
+            for (col, cell) in row_cells.iter_mut().take(num_cols).enumerate() {
+                let Some((marker, placement)) = graphics.marker(cell) else {
+                    continue;
+                };
+                *cell = Cell::default();
+                if placement.is_none() {
+                    continue;
+                }
+                match strips[first_of_row..].last_mut() {
+                    Some(strip)
+                        if strip.key == marker.key
+                            && strip.picture_row == marker.row
+                            && strip.col + strip.len == col
+                            && strip.picture_col + strip.len == marker.col =>
+                    {
+                        strip.len += 1;
+                    }
+                    _ => strips.push(Strip {
+                        key: marker.key,
+                        top: line_idx,
+                        lines: 1,
+                        col,
+                        len: 1,
+                        picture_row: marker.row,
+                        picture_col: marker.col,
+                    }),
+                }
+            }
+            // A strip right under one of the same shape is more of it.
+            let mut index = first_of_row;
+            while index < strips.len() {
+                let (above, here) = strips.split_at_mut(index);
+                let strip = &here[0];
+                let grown = above.iter_mut().find(|above| {
+                    above.key == strip.key
+                        && (above.col, above.len, above.picture_col) == (strip.col, strip.len, strip.picture_col)
+                        && above.top + above.lines == strip.top
+                        && above.picture_row + above.lines == strip.picture_row
+                });
+                match grown {
+                    Some(above) => {
+                        above.lines += 1;
+                        strips.remove(index);
+                    }
+                    None => index += 1,
+                }
+            }
             let cells: Vec<(usize, Cell)> =
                 row_cells.iter().take(num_cols).cloned().enumerate().collect();
 
@@ -691,6 +765,42 @@ impl TerminalRenderer {
             }
         }
 
+        // The pictures: for each strip of cells, the part of the picture
+        // that is on them. The whole picture is painted where it would be,
+        // and cut off at the edges of the strip.
+        for strip in strips {
+            let Some(placement) = graphics.placement(strip.key) else {
+                continue;
+            };
+            let cells = |x: f32, y: f32| Point { x: self.cell_width * x, y: self.cell_height * y };
+            let strip_origin = origin + cells(strip.col as f32, strip.top as f32);
+            let shown = Bounds {
+                origin: strip_origin - cells(strip.picture_col as f32, strip.picture_row as f32)
+                    + cells(placement.offset.0, placement.offset.1),
+                size: Size {
+                    width: self.cell_width * placement.size.0,
+                    height: self.cell_height * placement.size.1,
+                },
+            };
+            // `shown` is the part `source` of the picture.
+            let (left, top, width, height) = placement.source;
+            let whole = Size { width: shown.size.width / width, height: shown.size.height / height };
+            let picture = Bounds {
+                origin: shown.origin - Point { x: whole.width * left, y: whole.height * top },
+                size: whole,
+            };
+            let strip_bounds = Bounds {
+                origin: strip_origin,
+                size: Size {
+                    width: self.cell_width * strip.len as f32,
+                    height: self.cell_height * strip.lines as f32,
+                },
+            };
+            let mask = ContentMask { bounds: strip_bounds.intersect(&shown) };
+            window.with_content_mask(Some(mask), |window| {
+                let _ = window.paint_image(picture, Corners::default(), placement.picture.image.clone(), 0, false);
+            });
+        }
     }
 }
 
@@ -753,7 +863,10 @@ impl TerminalRenderer {
             for col in 0..=columns {
                 let here = (col < columns).then(|| &cells[col]).and_then(|cell| {
                     let bg = self.palette.resolve(cell.bg, colors);
-                    if bg != default_bg {
+                    if graphics::marker_of(cell).is_some() {
+                        // A picture: its cells' colours are not colours.
+                        Some((gpui::white().opacity(0.3), scrollbar::LINE_HEIGHT))
+                    } else if bg != default_bg {
                         Some((bg.opacity(0.75), scrollbar::LINE_HEIGHT))
                     } else if cell.c != ' ' && cell.c != '\0' {
                         let fg = self.palette.resolve(cell.fg, colors);
