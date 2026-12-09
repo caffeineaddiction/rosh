@@ -104,5 +104,5 @@ start and used from there. `ROSH_CONPTY=system` uses the one in Windows.
 ## Plan
 
 1. A working local terminal on Windows and macOS (this proof of concept).
-2. Effects in the style of [aniterm](../aniterm), drawn by rosh itself.
+2. Effects in the style of [aniterm](https://aniterm.devtag.fun/), drawn by rosh itself.
 3. wosh sessions as a second kind of backend next to the local PTY.
