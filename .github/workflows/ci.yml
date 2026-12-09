@@ -4,6 +4,22 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Every push is built on the three systems, and the packages are kept with
+# the run. A tag `v<version>` (the version in Cargo.toml) also makes a
+# release with them:
+#
+#   git tag v0.1.0 && git push origin v0.1.0
+#
+# The Mac app is signed with a Developer ID and notarized when these
+# secrets are set, and has an ad-hoc signature otherwise:
+#
+#   MACOS_CERTIFICATE           the Developer ID Application certificate
+#                               with its key, a .p12 file in base64
+#   MACOS_CERTIFICATE_PASSWORD  the password of the .p12 file
+#   APPLE_ID                    the Apple account of the developer
+#   APPLE_TEAM_ID               its team id (10 characters)
+#   APPLE_APP_PASSWORD          an app-specific password of that account
+
 jobs:
   build:
     strategy:
@@ -11,11 +27,11 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            bin: rosh.exe
+            package: rosh-windows-x64.exe
           - os: macos-latest
-            bin: rosh
+            package: rosh-macos-arm64.zip
           - os: ubuntu-latest
-            bin: rosh
+            package: rosh-linux-x64.tar.gz
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -29,7 +45,100 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cp target/release/rosh.exe "${{ matrix.package }}"
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: tar -czf "${{ matrix.package }}" -C target/release rosh
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          set -eu
+          app=target/release/rosh.app
+          # ditto keeps the signature and the permissions; plain zip does not.
+          pack() { rm -f "${{ matrix.package }}"; ditto -c -k --keepParent "$app" "${{ matrix.package }}"; }
+
+          if [ -z "$MACOS_CERTIFICATE" ]; then
+            echo "no certificate: the app gets an ad-hoc signature"
+            sh tools/bundle-macos.sh
+            pack
+            exit 0
+          fi
+
+          # The certificate goes into a keychain of its own, which codesign
+          # may use without asking.
+          keychain=$RUNNER_TEMP/sign.keychain-db
+          keychain_password=$(uuidgen)
+          echo "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" \
+            -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          identity=$(security find-identity -v -p codesigning "$keychain" | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)
+          [ -n "$identity" ] || { echo "no Developer ID Application certificate in MACOS_CERTIFICATE" >&2; exit 1; }
+
+          ROSH_SIGN_IDENTITY=$identity sh tools/bundle-macos.sh
+          codesign --verify --strict --verbose=2 "$app"
+
+          # Apple checks the app and gives a ticket, which is stapled to it
+          # so that it also starts on a Mac that is offline.
+          if [ -n "$APPLE_ID" ]; then
+            pack
+            xcrun notarytool submit "${{ matrix.package }}" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_APP_PASSWORD" --wait
+            xcrun stapler staple "$app"
+          else
+            echo "no APPLE_ID: signed, but not notarized"
+          fi
+          pack
+          security delete-keychain "$keychain"
+
       - uses: actions/upload-artifact@v4
         with:
           name: rosh-${{ matrix.os }}
-          path: target/release/${{ matrix.bin }}
+          path: ${{ matrix.package }}
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag is the version in Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "the tag is $GITHUB_REF_NAME, but Cargo.toml has version $version" >&2
+            exit 1
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd packages
+          sha256sum rosh-* > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" rosh-* SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --title "rosh $GITHUB_REF_NAME" --generate-notes

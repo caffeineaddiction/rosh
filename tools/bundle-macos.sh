@@ -5,6 +5,10 @@
 #   cargo build --release && tools/bundle-macos.sh [DIRECTORY]
 #
 # The app is written to DIRECTORY (default: target/release).
+#
+# ROSH_SIGN_IDENTITY names the certificate to sign with, for an app to give
+# to others ("Developer ID Application: NAME (TEAM)"). Without it the app
+# gets an ad-hoc signature, which is enough on the Mac that built it.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -35,7 +39,12 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-# An ad-hoc signature: Apple silicon runs nothing unsigned, and copying the
-# binary into the bundle leaves it without a valid one.
-codesign --force --sign - "$app" >/dev/null 2>&1 || echo "warning: codesign failed; the app may not start" >&2
+if [ -n "${ROSH_SIGN_IDENTITY:-}" ]; then
+    # Notarization wants the hardened runtime and a timestamp.
+    codesign --force --options runtime --timestamp --sign "$ROSH_SIGN_IDENTITY" "$app"
+else
+    # An ad-hoc signature: Apple silicon runs nothing unsigned, and copying
+    # the binary into the bundle leaves it without a valid one.
+    codesign --force --sign - "$app" >/dev/null 2>&1 || echo "warning: codesign failed; the app may not start" >&2
+fi
 echo "$app"

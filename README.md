@@ -109,6 +109,20 @@ On Windows, `rosh.exe` also carries Microsoft's current console host
 old and faulty. It is unpacked to `%LOCALAPPDATA%\rosh\conpty` at the first
 start and used from there. `ROSH_CONPTY=system` uses the one in Windows.
 
+## Releases
+
+`.github/workflows/ci.yml` builds every push on Windows, macOS and Linux
+and keeps the packages with the run. A tag makes a release on GitHub with
+them. It must be the version in `Cargo.toml`:
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+The Mac app is signed and notarized when the repository has the secrets
+that the workflow file lists; otherwise it has an ad-hoc signature, and
+macOS asks before it opens a downloaded copy.
+
 ## Parts
 
 * [gpui](https://crates.io/crates/gpui): window, text and GPU rendering.
