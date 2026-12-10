@@ -242,7 +242,13 @@ pub fn install(cx: &mut App, window: WindowHandle<crate::Rosh>) {
         macro_rules! connect {
             ($($action:ident),*) => {$(
                 cx.on_action(move |_: &actions::$action, cx| {
-                    let _ = window.update(cx, |rosh, _window, cx| rosh.run(Command::$action, cx));
+                    // GPUI calls this while it has the front window taken
+                    // out for an update of its own, and an update inside
+                    // that one fails ("window not found"): the entry would
+                    // do nothing. So wait until GPUI has put it back.
+                    cx.defer(move |cx| {
+                        let _ = window.update(cx, |rosh, _window, cx| rosh.run(Command::$action, cx));
+                    });
                 });
             )*};
         }
