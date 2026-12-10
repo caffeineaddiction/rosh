@@ -97,6 +97,15 @@ pub enum Does {
     Open(String),
 }
 
+/// Where the guides of the repository's `docs` folder are read.
+const GUIDES: &str = "https://github.com/caffeineaddiction/rosh/blob/master/docs/";
+
+/// The button of a message that opens a guide: `page` is a file of `docs`,
+/// with the section after a `#` if one is meant.
+pub fn guide(page: &str) -> Action {
+    Action { label: "Open Guide".into(), does: Does::Open(format!("{GUIDES}{page}")) }
+}
+
 /// What a source says when it has no key, and what can be done about it.
 pub struct Advice {
     pub detail: String,

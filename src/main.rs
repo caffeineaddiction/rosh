@@ -624,7 +624,12 @@ impl Rosh {
                     if self.agent_on().is_none() {
                         detail = format!("{detail}\n\n{AGENT_OFF}");
                     }
-                    self.messages.push(("A key was made in the Secure Enclave".into(), detail));
+                    // The guide says what ssh needs to be told of the key.
+                    let actions = vec![
+                        agent::Action { label: "Copy Public Key".into(), does: agent::Does::Copy(format!("{line}\n")) },
+                        agent::guide("ssh-config.md"),
+                    ];
+                    self.offers.push(("A key was made in the Secure Enclave".into(), detail, actions));
                 }
                 Err(err) => self.messages.push(("No key was made".into(), err)),
             },

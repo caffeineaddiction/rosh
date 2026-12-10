@@ -89,6 +89,12 @@ clipboard. The agent only lists keys and signs: `ssh-add` cannot add to it.
 Keys of FIDO2 authenticators (`sk-...`) and certificates are not supported.
 What the Secure Enclave needs is kept in `keys` next to `settings.json`.
 
+Step by step, in [`docs`](docs/README.md):
+[a YubiKey for ssh](docs/yubikey.md) (PIN, PUK, making the key) and
+[telling ssh about a key](docs/ssh-config.md) (`~/.ssh/config`, and what
+to look at when ssh does not use the agent). Messages of rosh that have a
+command in them open these pages with "Open Guide".
+
 ## Menus
 
 File, Edit, View and Keys: in the bar at the top of the window on Windows and

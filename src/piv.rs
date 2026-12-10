@@ -69,7 +69,7 @@ fn no_key_advice(ykman: Option<&Path>) -> Advice {
             let command = if cfg!(windows) { format!("& {command}") } else { command };
             Advice {
                 detail: format!("{no_key} ykman makes one:\n\n{command}\n\n{after}"),
-                actions: vec![copy("Copy Command", command)],
+                actions: vec![copy("Copy Command", command), agent::guide("yubikey.md#make-the-key")],
             }
         }
         None => {
@@ -83,6 +83,7 @@ fn no_key_advice(ykman: Option<&Path>) -> Advice {
                 None => YKMAN_PAGE.to_string(),
             };
             actions.push(copy("Copy Key Command", command.clone()));
+            actions.push(agent::guide("yubikey.md#make-the-key"));
             Advice {
                 detail: format!(
                     "{no_key} ykman, Yubico's tool, makes one, and it is not installed. Get it from\n\n{install}\n\n\
@@ -193,7 +194,15 @@ impl Piv {
                 }
                 // Never try a PIN twice: three wrong ones block the YubiKey.
                 Err(Error::WrongPin { tries: 0 }) | Err(Error::PinLocked) => {
-                    return Err("The PIN of the YubiKey is blocked. The PUK unblocks it (ykman piv access unblock-pin).".into());
+                    // With buttons, and so not as the error: that one
+                    // would be a second message.
+                    let command = "ykman piv access unblock-pin";
+                    ui.offer(
+                        "The PIN of the YubiKey is blocked",
+                        &format!("Three wrong PINs block it. The PUK unblocks it and sets a new PIN:\n\n{command}"),
+                        vec![Action { label: "Copy Command".into(), does: Does::Copy(command.into()) }, agent::guide("yubikey.md#a-blocked-pin")],
+                    );
+                    return Err(String::new());
                 }
                 Err(Error::WrongPin { tries }) => detail = format!("That was not the PIN. {tries} tries are left."),
                 Err(err) => return Err(format!("YubiKey: {err}")),
@@ -317,15 +326,17 @@ mod tests {
         assert_eq!(find_ykman(std::slice::from_ref(&dir)), Some(dir.join(name)));
 
         let there = no_key_advice(Some(&dir.join(name)));
-        let [Action { does: Does::Copy(command), .. }] = &there.actions[..] else { panic!("{:?}", there.actions) };
+        let [Action { does: Does::Copy(command), .. }, guide] = &there.actions[..] else { panic!("{:?}", there.actions) };
+        assert_eq!(*guide, agent::guide("yubikey.md#make-the-key"));
         assert!(command.contains(&dir.join(name).display().to_string()) && command.ends_with(GENERATE), "{command}");
         assert!(there.detail.contains(command.as_str()));
 
         let missing = no_key_advice(None);
         assert!(missing.detail.contains(YKMAN_PAGE) && missing.detail.contains("not installed"));
         assert_eq!(missing.actions[0].does, Does::Open(YKMAN_PAGE.into()));
-        let last = missing.actions.last().unwrap();
-        assert_eq!(last.does, Does::Copy(format!("ykman {GENERATE}")));
+        let [.., key, guide] = &missing.actions[..] else { panic!("{:?}", missing.actions) };
+        assert_eq!(key.does, Does::Copy(format!("ykman {GENERATE}")));
+        assert_eq!(*guide, agent::guide("yubikey.md#make-the-key"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
