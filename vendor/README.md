@@ -30,6 +30,10 @@ A copy of [gpui-terminal](https://github.com/zortax/gpui-terminal) 0.1.0
   on a Mac. A program that
   tracks the mouse gets left clicks instead, unless Shift is held. Upstream
   has all of this as stubs.
+* Mouse movement is reported to a program that asks for it (modes 1002 and
+  1003), and text a program puts on the clipboard with OSC 52 goes to the
+  system clipboard when no callback is set. A program that selects text
+  itself (tmux, herdr, vim) needs both.
 * Pictures, with the kitty graphics protocol (`src/graphics.rs`). The
   commands are taken out of the output before alacritty's parser, which
   drops them, and the cells a picture covers are marked so that it moves

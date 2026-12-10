@@ -494,6 +494,10 @@ pub struct TerminalView {
     /// The same for the right button.
     right_reported: bool,
 
+    /// The cell of the last mouse report, so that a movement inside a cell
+    /// is not reported again.
+    reported_cell: Option<AlacPoint>,
+
     /// Callback to notify the PTY about size changes
     resize_callback: Option<Arc<ResizeCallback>>,
 
@@ -683,6 +687,7 @@ impl TerminalView {
             reported_size,
             mouse_reported: false,
             right_reported: false,
+            reported_cell: None,
             config,
             _reader_task: reader_task,
             layout: Rc::new(Cell::new(None)),
@@ -1031,10 +1036,48 @@ impl TerminalView {
         let Some(bytes) = report else {
             return false;
         };
+        self.reported_cell = Some(cell);
         let mut writer = self.stdin_writer.lock();
         let _ = writer.write_all(&bytes);
         let _ = writer.flush();
         true
+    }
+
+    /// Tells a program that tracks the mouse that it moved: while a button
+    /// is held whose press the program got (a drag), or always when the
+    /// program asked for every movement. Without this a program cannot
+    /// select text itself.
+    fn report_motion(&mut self, event: &MouseMoveEvent) {
+        let mode = self.state.mode();
+        if !mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
+            return;
+        }
+        let button = match event.pressed_button {
+            Some(MouseButton::Left) if self.mouse_reported => Some(MouseButton::Left),
+            Some(MouseButton::Right) if self.right_reported => Some(MouseButton::Right),
+            // A press the program did not get: rosh is selecting, or the
+            // press was outside the terminal.
+            Some(_) => return,
+            None if event.modifiers.shift => return,
+            None => None,
+        };
+        let Some(layout) = self.layout.get() else {
+            return;
+        };
+        let (cols, rows) = self.state.with_term(|term| (term.columns(), term.screen_lines()));
+        let cell = layout.cell_at(event.position, cols, rows);
+        if self.reported_cell == Some(cell) {
+            return;
+        }
+        let modifiers =
+            crate::mouse::encode_modifiers(event.modifiers.shift, event.modifiers.alt, event.modifiers.control);
+        let Some(bytes) = crate::mouse::mouse_motion_report(button, cell, modifiers, mode) else {
+            return;
+        };
+        self.reported_cell = Some(cell);
+        let mut writer = self.stdin_writer.lock();
+        let _ = writer.write_all(&bytes);
+        let _ = writer.flush();
     }
 
     /// The characters on the cursor's line, for the text effects.
@@ -1274,6 +1317,10 @@ impl TerminalView {
             cx.notify();
         }
 
+        if self.scrollbar_grab.is_none() {
+            self.report_motion(event);
+        }
+
         if self.selection.is_some_and(|selection| selection.active) {
             if event.pressed_button != Some(MouseButton::Left) {
                 // The button was released outside the window.
@@ -1357,8 +1404,12 @@ impl TerminalView {
                     }
                 }
                 TerminalEvent::ClipboardStore(text) => {
+                    // OSC 52: a program that selects text itself (tmux,
+                    // herdr, vim) hands it over this way, also through ssh.
                     if let Some(ref callback) = self.clipboard_store_callback {
                         callback(window, cx, &text);
+                    } else {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
                     }
                 }
                 TerminalEvent::ClipboardLoad => {

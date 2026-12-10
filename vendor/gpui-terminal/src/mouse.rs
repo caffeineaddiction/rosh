@@ -299,6 +299,56 @@ pub fn mouse_button_report(
     Some(sequence.into_bytes())
 }
 
+/// The report of a mouse movement, for a program that asked for them.
+///
+/// `button` is the button that is held, if any. With `MOUSE_MOTION` (1003)
+/// every movement is reported; with `MOUSE_DRAG` (1002) only movements
+/// while a button is held. A program that asked for clicks alone (1000)
+/// gets none. This is what lets a program select text itself (tmux, herdr,
+/// vim in visual mode).
+///
+/// The format is that of a press with 32 added to the button code, and 3
+/// as the button when none is held.
+///
+/// # Examples
+///
+/// ```
+/// use gpui::MouseButton;
+/// use alacritty_terminal::term::TermMode;
+/// use alacritty_terminal::index::{Point, Line, Column};
+/// use gpui_terminal::mouse::mouse_motion_report;
+///
+/// let point = Point::new(Line(5), Column(10));
+/// let bytes = mouse_motion_report(Some(MouseButton::Left), point, 0, TermMode::MOUSE_DRAG);
+/// assert_eq!(bytes.unwrap(), b"\x1b[<32;11;6M");
+/// ```
+pub fn mouse_motion_report(
+    button: Option<MouseButton>,
+    point: AlacPoint,
+    modifiers: u8,
+    mode: TermMode,
+) -> Option<Vec<u8>> {
+    let wanted = if button.is_some() {
+        mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION)
+    } else {
+        mode.contains(TermMode::MOUSE_MOTION)
+    };
+    if !wanted {
+        return None;
+    }
+    let button_code = match button {
+        Some(MouseButton::Left) => 0,
+        Some(MouseButton::Middle) => 1,
+        Some(MouseButton::Right) => 2,
+        None => 3,
+        _ => return None,
+    };
+    let button_value = (button_code | modifiers) + 32;
+    let col = point.column.0 + 1;
+    let row = point.line.0 + 1;
+    Some(format!("\x1b[<{};{};{}M", button_value, col, row).into_bytes())
+}
+
 /// Generate scroll wheel report escape sequence.
 ///
 /// This function generates the escape sequence for scroll wheel events.
@@ -516,6 +566,22 @@ mod tests {
         let point = pixel_to_cell(position, origin, cell_width, cell_height);
         assert_eq!(point.column.0, 0);
         assert_eq!(point.line.0, 0);
+    }
+
+    #[test]
+    fn test_motion_report() {
+        let cell = AlacPoint::new(Line(2), Column(4));
+        let left = Some(MouseButton::Left);
+        // A drag is reported with 1002 and with 1003, not with 1000.
+        assert_eq!(mouse_motion_report(left, cell, 0, TermMode::MOUSE_DRAG).unwrap(), b"\x1b[<32;5;3M");
+        assert_eq!(mouse_motion_report(left, cell, 0, TermMode::MOUSE_MOTION).unwrap(), b"\x1b[<32;5;3M");
+        assert!(mouse_motion_report(left, cell, 0, TermMode::MOUSE_REPORT_CLICK).is_none());
+        // A movement without a button only with 1003.
+        assert_eq!(mouse_motion_report(None, cell, 0, TermMode::MOUSE_MOTION).unwrap(), b"\x1b[<35;5;3M");
+        assert!(mouse_motion_report(None, cell, 0, TermMode::MOUSE_DRAG).is_none());
+        // Modifiers and the other buttons.
+        let right = Some(MouseButton::Right);
+        assert_eq!(mouse_motion_report(right, cell, 16, TermMode::MOUSE_DRAG).unwrap(), b"\x1b[<50;5;3M");
     }
 
     #[test]
