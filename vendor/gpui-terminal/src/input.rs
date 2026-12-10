@@ -10,6 +10,8 @@
 //! | Key | Sequence | Notes |
 //! |-----|----------|-------|
 //! | Enter | `\r` (0x0D) | Carriage return |
+//! | Shift+Enter, Ctrl+Enter | `\n` (0x0A) | Line feed, as Ctrl+J |
+//! | Alt+Enter | `\x1b\r` | Enter with the prefix of Alt |
 //! | Escape | `\x1b` (0x1B) | ESC |
 //! | Backspace | `\x7f` (0x7F) | DEL |
 //! | Tab | `\t` (0x09) | Horizontal tab |
@@ -123,6 +125,12 @@ pub fn keystroke_to_bytes(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u
             }
             return Some(b" ".to_vec());
         }
+        // Shift+Enter and Ctrl+Enter send a line feed, which is what
+        // Ctrl+J sends: a program that tells it from Enter (Claude Code,
+        // an editor of several lines) begins a new line, and to any other
+        // it is Enter. Alt+Enter is Enter with the prefix of Alt.
+        "enter" if keystroke.modifiers.shift || keystroke.modifiers.control => return Some(b"\n".to_vec()),
+        "enter" if keystroke.modifiers.alt => return Some(b"\x1b\r".to_vec()),
         "enter" => return Some(b"\r".to_vec()),
         "escape" => return Some(b"\x1b".to_vec()),
         "backspace" => return Some(b"\x7f".to_vec()),
@@ -267,6 +275,14 @@ mod tests {
         let keystroke = Keystroke::parse("enter").unwrap();
         let bytes = keystroke_to_bytes(&keystroke, TermMode::empty());
         assert_eq!(bytes, Some(b"\r".to_vec()));
+    }
+
+    #[test]
+    fn test_enter_with_modifiers() {
+        for (keys, bytes) in [("shift-enter", &b"\n"[..]), ("ctrl-enter", b"\n"), ("alt-enter", b"\x1b\r")] {
+            let keystroke = Keystroke::parse(keys).unwrap();
+            assert_eq!(keystroke_to_bytes(&keystroke, TermMode::empty()).as_deref(), Some(bytes), "{keys}");
+        }
     }
 
     #[test]

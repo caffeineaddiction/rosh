@@ -39,6 +39,9 @@ A copy of [gpui-terminal](https://github.com/zortax/gpui-terminal) 0.1.0
   drops them, and the cells a picture covers are marked so that it moves
   with them. The terminal also answers `CSI 14 t` (the size of the text
   area in pixels), and the resize callback gets that size for the PTY.
+* Shift+Enter and Ctrl+Enter send a line feed (what Ctrl+J sends) and
+  Alt+Enter sends ESC and Enter. Upstream sends a plain Enter for all, so
+  a program could not tell them apart (a new line in Claude Code).
 * The character under the block cursor is drawn in the background colour
   instead of being hidden.
 
