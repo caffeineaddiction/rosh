@@ -5242,7 +5242,7 @@ dependencies = [
 
 [[package]]
 name = "rosh"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "core-foundation 0.10.0",
