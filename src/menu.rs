@@ -1,4 +1,4 @@
-//! The menus: File, Edit and View. `Rosh::on_key` has the keys for some of
+//! The menus: File, Edit, View and Keys. `Rosh::on_key` has the keys for some of
 //! the entries.
 //!
 //! macOS shows an application's menus at the top of the screen, so there
@@ -27,6 +27,16 @@ pub enum Command {
     ZoomIn,
     ZoomOut,
     ZoomReset,
+    ToggleAgent,
+    ToggleYubikey,
+    UnlockKeys,
+    LockKeys,
+    CopyPublicKeys,
+    // The Secure Enclave: these are in the menu on a Mac only.
+    CreateEnclaveKey,
+    DeleteEnclaveKey,
+    RememberPassphrases,
+    ForgetPassphrases,
 }
 
 pub struct Menu {
@@ -41,11 +51,14 @@ pub enum Item {
 }
 
 /// What the entries' texts depend on.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct State {
     pub recording: bool,
     pub minimap: bool,
     pub effects: bool,
+    /// The ssh agent is on, and it uses the YubiKey.
+    pub agent: bool,
+    pub yubikey: bool,
 }
 
 /// The menus for `state`.
@@ -57,6 +70,27 @@ pub fn menus(state: State) -> Vec<Menu> {
         Item::Entry { label, command }
     };
     let record = if state.recording { "Stop Recording" } else { "Start Recording" };
+    // The agent's keys (see `agent`).
+    let mut keys = vec![check(state.agent, "ssh Agent", Command::ToggleAgent)];
+    if cfg!(feature = "yubikey") {
+        keys.push(check(state.agent && state.yubikey, "Use YubiKey", Command::ToggleYubikey));
+    }
+    keys.extend([
+        Item::Separator,
+        check(false, "Unlock Keys", Command::UnlockKeys),
+        check(false, "Lock Keys", Command::LockKeys),
+        check(false, "Copy Public Keys", Command::CopyPublicKeys),
+    ]);
+    if cfg!(target_os = "macos") {
+        keys.extend([
+            Item::Separator,
+            check(false, "Create Secure Enclave Key", Command::CreateEnclaveKey),
+            check(false, "Delete Secure Enclave Key...", Command::DeleteEnclaveKey),
+            Item::Separator,
+            check(false, "Save Passphrases with Touch ID...", Command::RememberPassphrases),
+            check(false, "Forget Saved Passphrases", Command::ForgetPassphrases),
+        ]);
+    }
     vec![
         Menu {
             title: "File",
@@ -92,6 +126,7 @@ pub fn menus(state: State) -> Vec<Menu> {
                 check(false, "Previous Tab", Command::PreviousTab),
             ],
         },
+        Menu { title: "Keys", items: keys },
     ]
 }
 
@@ -125,7 +160,16 @@ mod actions {
             ToggleEffects,
             ZoomIn,
             ZoomOut,
-            ZoomReset
+            ZoomReset,
+            ToggleAgent,
+            ToggleYubikey,
+            UnlockKeys,
+            LockKeys,
+            CopyPublicKeys,
+            CreateEnclaveKey,
+            DeleteEnclaveKey,
+            RememberPassphrases,
+            ForgetPassphrases
         ]
     );
 }
@@ -156,6 +200,15 @@ pub fn native(menus: &[Menu]) -> Vec<gpui::Menu> {
                 Command::ZoomIn => MenuItem::action(label, actions::ZoomIn),
                 Command::ZoomOut => MenuItem::action(label, actions::ZoomOut),
                 Command::ZoomReset => MenuItem::action(label, actions::ZoomReset),
+                Command::ToggleAgent => MenuItem::action(label, actions::ToggleAgent),
+                Command::ToggleYubikey => MenuItem::action(label, actions::ToggleYubikey),
+                Command::UnlockKeys => MenuItem::action(label, actions::UnlockKeys),
+                Command::LockKeys => MenuItem::action(label, actions::LockKeys),
+                Command::CopyPublicKeys => MenuItem::action(label, actions::CopyPublicKeys),
+                Command::CreateEnclaveKey => MenuItem::action(label, actions::CreateEnclaveKey),
+                Command::DeleteEnclaveKey => MenuItem::action(label, actions::DeleteEnclaveKey),
+                Command::RememberPassphrases => MenuItem::action(label, actions::RememberPassphrases),
+                Command::ForgetPassphrases => MenuItem::action(label, actions::ForgetPassphrases),
             }
         }
     };
@@ -195,7 +248,7 @@ pub fn install(cx: &mut App, window: WindowHandle<crate::Rosh>) {
         }
         connect!(
             NewTab, CloseTab, NextTab, PreviousTab, OpenRecording, ToggleRecording, OpenRecordings, OpenSettings, Quit, Copy, Paste, ToggleMinimap,
-            ToggleEffects, ZoomIn, ZoomOut, ZoomReset
+            ToggleEffects, ZoomIn, ZoomOut, ZoomReset, ToggleAgent, ToggleYubikey, UnlockKeys, LockKeys, CopyPublicKeys, CreateEnclaveKey, DeleteEnclaveKey, RememberPassphrases, ForgetPassphrases
         );
         cx.bind_keys([
             gpui::KeyBinding::new("cmd-q", actions::Quit, None),
@@ -234,16 +287,16 @@ mod tests {
     }
 
     #[test]
-    fn there_are_file_edit_and_view() {
-        let state = State { recording: false, minimap: true, effects: true };
+    fn there_are_file_edit_view_and_keys() {
+        let state = State { recording: false, minimap: true, effects: true, ..State::default() };
         let titles: Vec<_> = menus(state).iter().map(|menu| menu.title).collect();
-        assert_eq!(titles, ["File", "Edit", "View"]);
+        assert_eq!(titles, ["File", "Edit", "View", "Keys"]);
     }
 
     #[test]
     fn the_recording_entry_says_what_it_will_do() {
-        let idle = labels(State { recording: false, minimap: true, effects: true });
-        let busy = labels(State { recording: true, minimap: true, effects: true });
+        let idle = labels(State { recording: false, minimap: true, effects: true, ..State::default() });
+        let busy = labels(State { recording: true, minimap: true, effects: true, ..State::default() });
         assert!(idle.contains(&"Start Recording".to_string()));
         assert!(busy.contains(&"Stop Recording".to_string()));
         assert!(idle.iter().any(|label| label.contains("settings.json")));
@@ -251,7 +304,7 @@ mod tests {
 
     #[test]
     fn switched_on_entries_have_a_tick() {
-        let all = labels(State { recording: false, minimap: true, effects: false });
+        let all = labels(State { recording: false, minimap: true, effects: false, ..State::default() });
         assert!(all.contains(&"\u{2713} Minimap".to_string()));
         assert!(all.contains(&"\u{2003} Text Effects".to_string()));
     }
@@ -259,7 +312,7 @@ mod tests {
     #[test]
     fn no_command_is_in_the_menus_twice() {
         let mut commands = Vec::new();
-        for menu in menus(State { recording: false, minimap: true, effects: true }) {
+        for menu in menus(State { recording: false, minimap: true, effects: true, ..State::default() }) {
             for item in menu.items {
                 if let Item::Entry { command, .. } = item {
                     assert!(!commands.contains(&command), "{command:?} twice");
@@ -267,6 +320,18 @@ mod tests {
                 }
             }
         }
-        assert_eq!(commands.len(), 16);
+        // The entries for the Secure Enclave are there on a Mac only.
+        let yubikey = usize::from(cfg!(feature = "yubikey"));
+        assert_eq!(commands.len(), yubikey + if cfg!(target_os = "macos") { 24 } else { 20 });
+    }
+
+    #[test]
+    fn the_keys_menu_locks_and_unlocks() {
+        let all = labels(State { recording: false, minimap: true, effects: true, ..State::default() });
+        assert!(all.contains(&"\u{2003} Unlock Keys".to_string()) && all.contains(&"\u{2003} Lock Keys".to_string()));
+        assert!(all.contains(&"\u{2003} ssh Agent".to_string()));
+        let on = labels(State { agent: true, ..State::default() });
+        assert!(on.contains(&"\u{2713} ssh Agent".to_string()));
+        assert_eq!(all.iter().any(|label| label.contains("Secure Enclave")), cfg!(target_os = "macos"));
     }
 }

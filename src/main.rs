@@ -13,6 +13,9 @@
 //! `ROSH_RECORD=1` or `ROSH_RECORD=FILE` does the same. A recording can
 //! also be started and stopped from the File menu.
 //!
+//! With `"agent": true` in the settings rosh is an ssh agent for the
+//! programs in its tabs (see `agent`).
+//!
 //! Settings are in `settings.json` (see `settings`); File > Settings opens
 //! it. The command line and the `ROSH_*` environment variables win over it.
 
@@ -30,9 +33,14 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+mod agent;
 #[cfg(windows)]
 mod conpty;
+#[cfg(target_os = "macos")]
+mod enclave;
 mod menu;
+#[cfg(feature = "yubikey")]
+mod piv;
 mod play;
 mod record;
 mod settings;
@@ -121,6 +129,17 @@ enum Wake {
     Refresh,
 }
 
+/// A passphrase or PIN the agent waits for, and what was typed of it.
+struct SecretPrompt {
+    title: String,
+    detail: String,
+    typed: agent::Secret,
+    reply: flume::Sender<Option<agent::Secret>>,
+}
+
+/// What Keys > ... says when there is no agent.
+const AGENT_OFF: &str = "The agent is off. Keys > ssh Agent switches it on.";
+
 /// Where a recording's player sends what it plays: to the tab's terminal.
 struct TabScreen {
     output: std::sync::mpsc::Sender<Vec<u8>>,
@@ -163,6 +182,18 @@ struct Rosh {
     focus_terminal: bool,
     /// Things to tell the user at the next draw (a title and the details).
     messages: Vec<(String, String)>,
+    /// Messages with buttons that do something (a title, the details and
+    /// the buttons).
+    offers: Vec<(String, String, Vec<agent::Action>)>,
+    /// The ssh agent, if the settings ask for one.
+    agent: Option<agent::Agent>,
+    /// What the agent asks the user for; the first is on the screen.
+    prompts: std::collections::VecDeque<SecretPrompt>,
+    /// A line the agent shows while it waits for the user.
+    notice: Option<String>,
+    /// Ask at the next draw whether the key of the Secure Enclave is to go.
+    #[cfg(target_os = "macos")]
+    confirm_delete: bool,
 }
 
 /// The configuration of a tab's terminal.
@@ -190,7 +221,12 @@ fn terminal_config(settings: &Settings, size_lock: Option<SizeLock>) -> Terminal
 }
 
 impl Rosh {
-    fn new(settings: Settings, recordings_dir: PathBuf, cx: &mut Context<Self>) -> Self {
+    fn new(
+        settings: Settings,
+        recordings_dir: PathBuf,
+        agent: Option<(agent::Agent, flume::Receiver<agent::Request>)>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         // Threads (a program's exit, a player) reach the window through
         // this channel.
         let (wake, woken) = flume::unbounded();
@@ -200,6 +236,16 @@ impl Rosh {
                     break;
                 }
             }
+        })
+        .detach();
+        let agent = agent.map(|(agent, requests)| {
+            Self::listen_to_agent(requests, cx);
+            agent
+        });
+        // Dropping the agent removes its socket.
+        cx.on_app_quit(|rosh, _| {
+            rosh.agent.take();
+            async {}
         })
         .detach();
         Self {
@@ -214,7 +260,121 @@ impl Rosh {
             shown_title: String::new(),
             focus_terminal: true,
             messages: Vec::new(),
+            offers: Vec::new(),
+            agent,
+            prompts: Default::default(),
+            notice: None,
+            #[cfg(target_os = "macos")]
+            confirm_delete: false,
         }
+    }
+
+    /// The agent's threads ask the user through this channel.
+    fn listen_to_agent(requests: flume::Receiver<agent::Request>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            while let Ok(request) = requests.recv_async().await {
+                if this.update(cx, |rosh, cx| rosh.asked(request, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The agent, if it is switched on.
+    fn agent_on(&self) -> Option<&agent::Agent> {
+        self.agent.as_ref().filter(|_| self.settings.agent)
+    }
+
+    /// Switches the agent, and whether it uses the YubiKey, for now and in
+    /// `settings.json`. The agent is started if it never was.
+    fn set_agent(&mut self, on: bool, yubikey: bool, cx: &mut Context<Self>) {
+        if on && self.agent.is_none() {
+            let options = agent::Options { keys: self.settings.agent_keys.clone(), yubikey };
+            match agent::Agent::start(options) {
+                Ok((agent, requests, problems)) => {
+                    if !problems.is_empty() {
+                        self.messages.push(("The agent does not have every key".into(), problems.join("\n")));
+                    }
+                    Self::listen_to_agent(requests, cx);
+                    self.agent = Some(agent);
+                }
+                Err(error) => return self.messages.push(("The ssh agent was not started".into(), error)),
+            }
+        }
+        let was_on = self.settings.agent;
+        (self.settings.agent, self.settings.agent_yubikey) = (on, yubikey);
+        if let Some(agent) = &self.agent {
+            agent.set_on(on);
+            agent.set_yubikey(yubikey);
+        }
+        self.menus_changed(cx);
+        if let Err(error) = Settings::change_file(|settings| (settings.agent, settings.agent_yubikey) = (on, yubikey)) {
+            self.messages.push(("settings.json was not changed".into(), format!("The change holds until rosh quits.\n{error}")));
+        }
+        self.notice = match (on, was_on) {
+            // A program that runs has its environment already.
+            (true, false) => Some("The agent is on in tabs opened from now on".into()),
+            (false, true) => Some("The agent is off".into()),
+            _ => None,
+        };
+    }
+
+    /// Does what the agent asks of the window.
+    fn asked(&mut self, request: agent::Request, cx: &mut Context<Self>) {
+        match request {
+            agent::Request::Secret { title, detail, reply } => {
+                self.prompts.push_back(SecretPrompt { title, detail, typed: Default::default(), reply });
+                // The ssh that waits may run in a tab that is not looked at.
+                cx.activate(true);
+            }
+            agent::Request::Notice(notice) => self.notice = notice,
+            agent::Request::Message { title, detail, actions } if actions.is_empty() => self.messages.push((title, detail)),
+            agent::Request::Message { title, detail, actions } => self.offers.push((title, detail, actions)),
+            agent::Request::Clipboard(text) => {
+                self.notice = Some(format!("Copied {} public key(s)", text.lines().count()));
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+            }
+        }
+        cx.notify();
+    }
+
+    /// The keys while the agent waits for a passphrase or PIN: they are
+    /// typed into the prompt, and none reaches the program.
+    fn prompt_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(prompt) = self.prompts.front_mut() else {
+            return;
+        };
+        let keystroke = &event.keystroke;
+        let command = keystroke.modifiers.control || keystroke.modifiers.platform;
+        match keystroke.key.as_str() {
+            // Enter with nothing typed is a slip, not an answer.
+            "enter" if prompt.typed.is_empty() => {}
+            "enter" => {
+                let prompt = self.prompts.pop_front().expect("there is one");
+                let _ = prompt.reply.send(Some(prompt.typed));
+            }
+            "escape" => {
+                let prompt = self.prompts.pop_front().expect("there is one");
+                let _ = prompt.reply.send(None);
+            }
+            "backspace" => {
+                prompt.typed.pop();
+            }
+            "v" if command => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    prompt.typed.push_str(text.trim_end_matches(['\r', '\n']));
+                }
+            }
+            _ if command || keystroke.modifiers.alt => {}
+            key => match &keystroke.key_char {
+                Some(text) => prompt.typed.push_str(text),
+                None if key == "space" => prompt.typed.push(' '),
+                None if key.chars().count() == 1 => prompt.typed.push_str(key),
+                None => {}
+            },
+        }
+        cx.notify();
     }
 
     fn woken(&mut self, wake: Wake, cx: &mut Context<Self>) {
@@ -282,8 +442,9 @@ impl Rosh {
         let on_exit = move || {
             let _ = wake.send(Wake::Exited(id));
         };
+        let socket = self.agent_on().map(|agent| agent.socket.as_str());
         let Shell { master, reader, writer, killer } =
-            spawn_shell(argv, cols, rows, on_exit).map_err(|err| format!("cannot start {}: {err}", argv[0]))?;
+            spawn_shell(argv, cols, rows, socket, on_exit).map_err(|err| format!("cannot start {}: {err}", argv[0]))?;
         let reader = record::Tee { inner: reader, recorder: recorder.clone() };
 
         let resize_recorder = recorder.clone();
@@ -377,6 +538,8 @@ impl Rosh {
             recording: self.front().is_some_and(Tab::recording),
             minimap: self.settings.minimap,
             effects: self.settings.effects,
+            agent: self.settings.agent,
+            yubikey: self.settings.agent_yubikey,
         })
     }
 
@@ -417,12 +580,65 @@ impl Rosh {
                 let size = self.font_size;
                 self.configure(cx, |settings| settings.font_size = size)
             }
+            Command::ToggleAgent => self.set_agent(!self.settings.agent, self.settings.agent_yubikey, cx),
+            // The YubiKey is of use only with the agent: asking for it
+            // switches the agent on too.
+            Command::ToggleYubikey => {
+                let yubikey = !(self.settings.agent && self.settings.agent_yubikey);
+                self.set_agent(self.settings.agent || yubikey, yubikey, cx)
+            }
+            Command::UnlockKeys | Command::LockKeys | Command::CopyPublicKeys | Command::RememberPassphrases => {
+                // Not `agent_on`: the entries below change other fields.
+                match self.agent.as_ref().filter(|_| self.settings.agent) {
+                    Some(agent) => match command {
+                        Command::UnlockKeys => agent.unlock(),
+                        Command::LockKeys => {
+                            agent.lock();
+                            self.notice = Some("The keys are locked".into());
+                        }
+                        Command::CopyPublicKeys => agent.copy_public_keys(),
+                        _ => agent.remember_passphrases(),
+                    },
+                    None => self.messages.push(("No agent".into(), AGENT_OFF.into())),
+                }
+            }
+            Command::CreateEnclaveKey | Command::DeleteEnclaveKey | Command::ForgetPassphrases => self.enclave(command, cx),
         }
         // The keyboard belongs to the terminal again.
         self.focus_terminal = true;
         self.menus_changed(cx);
         cx.notify();
     }
+
+    /// The entries of the Keys menu that are about the Secure Enclave.
+    #[cfg(target_os = "macos")]
+    fn enclave(&mut self, command: Command, cx: &mut Context<Self>) {
+        match command {
+            Command::CreateEnclaveKey => match enclave::create() {
+                Ok(line) => {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!("{line}\n")));
+                    let mut detail = format!(
+                        "Its public half is on the clipboard, for the authorized_keys of a server:\n\n{line}\n\n\
+                         The key cannot leave this Mac. Each use asks for Touch ID or your password."
+                    );
+                    if self.agent_on().is_none() {
+                        detail = format!("{detail}\n\n{AGENT_OFF}");
+                    }
+                    self.messages.push(("A key was made in the Secure Enclave".into(), detail));
+                }
+                Err(err) => self.messages.push(("No key was made".into(), err)),
+            },
+            Command::DeleteEnclaveKey if enclave::exists() => self.confirm_delete = true,
+            Command::DeleteEnclaveKey => self.messages.push(("Nothing to delete".into(), "There is no key in the Secure Enclave.".into())),
+            _ => {
+                let detail = format!("{} stored passphrase(s) removed.", enclave::forget_passphrases());
+                self.messages.push(("Passphrases".into(), detail));
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn enclave(&mut self, _command: Command, _cx: &mut Context<Self>) {}
 
     /// Changes the settings for this session, in every tab. Nothing is
     /// written to `settings.json`.
@@ -491,6 +707,15 @@ impl Rosh {
     /// Keys that are the window's and not the program's: tabs, and the
     /// controls of a recording that is played.
     fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.prompts.is_empty() {
+            self.prompt_key(event, cx);
+            cx.stop_propagation();
+            return;
+        }
+        // A line of the agent stays until the next key.
+        if self.notice.take().is_some() {
+            cx.notify();
+        }
         let modifiers = event.keystroke.modifiers;
         let key = event.keystroke.key.to_ascii_lowercase();
         let command = match (modifiers.control, modifiers.shift, key.as_str()) {
@@ -544,7 +769,49 @@ impl Render for Rosh {
         // What could not be done where it came up, for want of the window.
         for (message, detail) in std::mem::take(&mut self.messages) {
             // The answer is not needed: there is only OK.
+            let detail = wrapped(&detail);
             let _ = window.prompt(PromptLevel::Warning, &message, Some(&detail), &["OK"], cx);
+        }
+        for (title, detail, actions) in std::mem::take(&mut self.offers) {
+            let mut buttons: Vec<&str> = actions.iter().map(|action| action.label.as_str()).collect();
+            buttons.push("Close");
+            let answer = window.prompt(PromptLevel::Info, &title, Some(&wrapped(&detail)), &buttons, cx);
+            cx.spawn(async move |this, cx| {
+                let Some(action) = answer.await.ok().and_then(|chosen| actions.get(chosen).cloned()) else {
+                    return;
+                };
+                let _ = this.update(cx, |rosh, cx| {
+                    match action.does {
+                        agent::Does::Copy(text) => {
+                            rosh.notice = Some(format!("Copied: {text}"));
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                        }
+                        agent::Does::Open(address) => cx.open_url(&address),
+                    }
+                    // The message comes back: there may be more than one
+                    // thing to take from it. Close ends it.
+                    rosh.offers.push((title, detail, actions));
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        #[cfg(target_os = "macos")]
+        if std::mem::take(&mut self.confirm_delete) {
+            let detail = "It cannot be made again: servers that have its public half will not let you in with it any more.";
+            let answer = window.prompt(PromptLevel::Critical, "Delete the key in the Secure Enclave?", Some(detail), &["Delete", "Cancel"], cx);
+            cx.spawn(async move |this, cx| {
+                if answer.await != Ok(0) {
+                    return;
+                }
+                let _ = this.update(cx, |rosh, cx| {
+                    if let Err(err) = enclave::delete() {
+                        rosh.messages.push(("The key was not deleted".into(), err));
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
         }
         let title = self.front().map(Tab::window_title).filter(|title| !title.is_empty());
         let title = title.unwrap_or_else(|| "rosh".to_string());
@@ -715,8 +982,96 @@ impl Render for Rosh {
                     .child(list),
             );
         }
+
+        if let Some(notice) = &self.notice {
+            root = root.child(
+                div()
+                    .absolute()
+                    .bottom(px(12.0))
+                    .right(px(12.0))
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .bg(rgb(menu::LIST_COLOR))
+                    .border_1()
+                    .border_color(rgb(menu::BORDER_COLOR))
+                    .rounded(px(4.0))
+                    .text_color(rgb(menu::TEXT_COLOR))
+                    .text_size(px(13.0))
+                    .child(notice.clone()),
+            );
+        }
+
+        // The agent's question, over everything else. Only the number of
+        // characters typed is shown.
+        if let Some(prompt) = self.prompts.front() {
+            let typed = "\u{2022}".repeat(prompt.typed.chars().count());
+            let field = div()
+                .h(px(28.0))
+                .px(px(8.0))
+                .flex()
+                .items_center()
+                .bg(rgb(menu::BAR_COLOR))
+                .border_1()
+                .border_color(rgb(menu::BORDER_COLOR))
+                .rounded(px(3.0))
+                .child(format!("{typed}\u{2502}"));
+            let panel = div()
+                .w(px(440.0))
+                .p(px(16.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .bg(rgb(menu::LIST_COLOR))
+                .border_1()
+                .border_color(rgb(menu::BORDER_COLOR))
+                .rounded(px(6.0))
+                .text_color(rgb(menu::TEXT_COLOR))
+                .text_size(px(13.0))
+                .child(prompt.title.clone())
+                .child(div().text_color(rgb(menu::DIM_TEXT_COLOR)).child(prompt.detail.clone()))
+                .child(field)
+                .child(div().text_color(rgb(menu::DIM_TEXT_COLOR)).child("Enter: OK    Esc: Cancel"));
+            root = root.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .occlude()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(gpui::rgba(0x00000080))
+                    .child(panel),
+            );
+        }
         root
     }
+}
+
+/// A message's details for the dialog. Windows and macOS show them in a
+/// dialog of their own, which breaks the lines. Elsewhere GPUI draws a
+/// narrow one that cuts a long line off: break the lines here.
+fn wrapped(detail: &str) -> String {
+    const WIDTH: usize = 38;
+    if cfg!(any(windows, target_os = "macos")) {
+        return detail.to_string();
+    }
+    let mut lines = Vec::new();
+    for paragraph in detail.lines() {
+        let mut line = String::new();
+        for word in paragraph.split(' ') {
+            if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > WIDTH {
+                lines.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
 }
 
 /// Marks the title of the open menu and the tab in front.
@@ -758,7 +1113,7 @@ fn default_shell() -> Vec<String> {
     }
 }
 
-fn home_dir() -> Option<std::ffi::OsString> {
+pub(crate) fn home_dir() -> Option<std::ffi::OsString> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
 }
 
@@ -780,11 +1135,13 @@ struct Shell {
 }
 
 /// Starts `argv` in a new PTY (ConPTY on Windows) of the given size.
+/// `agent_socket` is where the program finds rosh's ssh agent, if it runs.
 /// `on_exit` is called, in a thread of its own, when the program has ended.
 fn spawn_shell(
     argv: &[String],
     cols: u16,
     rows: u16,
+    agent_socket: Option<&str>,
     on_exit: impl FnOnce() + Send + 'static,
 ) -> anyhow::Result<Shell> {
     let pair = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })?;
@@ -799,6 +1156,9 @@ fn spawn_shell(
     }
     cmd.env("COLORTERM", "truecolor");
     cmd.env("TERM_PROGRAM", "rosh");
+    if let Some(socket) = agent_socket {
+        cmd.env("SSH_AUTH_SOCK", socket);
+    }
 
     let mut child = pair.slave.spawn_command(cmd)?;
     let killer = child.clone_killer();
@@ -901,6 +1261,21 @@ fn main() -> anyhow::Result<()> {
         RecordTo::File(path) => path,
     });
 
+    // The agent is there before the first tab, which is told of its socket.
+    let mut agent = None;
+    if settings.agent {
+        let options = agent::Options { keys: settings.agent_keys.clone(), yubikey: settings.agent_yubikey };
+        match agent::Agent::start(options) {
+            Ok((started, requests, problems)) => {
+                if !problems.is_empty() {
+                    startup_messages.push(("The agent does not have every key".into(), problems.join("\n")));
+                }
+                agent = Some((started, requests));
+            }
+            Err(error) => startup_messages.push(("The ssh agent was not started".into(), error)),
+        }
+    }
+
     // What the first tab could not do. It stops rosh: a recording that was
     // asked for and is not made would otherwise be missed only afterwards.
     let failure: Arc<Mutex<Option<String>>> = Arc::default();
@@ -914,7 +1289,7 @@ fn main() -> anyhow::Result<()> {
         let window = cx
             .open_window(options, |_window, cx| {
                 cx.new(|cx| {
-                    let mut rosh = Rosh::new(settings, recordings_dir, cx);
+                    let mut rosh = Rosh::new(settings, recordings_dir, agent, cx);
                     let first = match &play {
                         Some(path) => rosh.open_recording(path, cx),
                         None => rosh.open_shell(&argv, record_to, cx),

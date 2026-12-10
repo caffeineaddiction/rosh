@@ -53,6 +53,16 @@ pub struct Settings {
     /// directory.
     pub recordings_dir: String,
 
+    /// Run an ssh agent for the programs in the tabs (see `agent`). It
+    /// takes the place of the agent rosh was started with, if any.
+    pub agent: bool,
+    /// The private key files the agent signs with, for example
+    /// `["~/.ssh/id_ed25519"]`. Empty: every private key in `~/.ssh`. A
+    /// passphrase is asked for when a key is first needed.
+    pub agent_keys: Vec<String>,
+    /// The agent signs with the key in a YubiKey as well (PIV, slot 9a).
+    pub agent_yubikey: bool,
+
     pub colors: Colors,
 }
 
@@ -74,6 +84,9 @@ impl Default for Settings {
             ctrl_copy_paste: true,
             record: false,
             recordings_dir: String::new(),
+            agent: false,
+            agent_keys: Vec::new(),
+            agent_yubikey: false,
             colors: Colors::default(),
         }
     }
@@ -197,6 +210,24 @@ impl Settings {
         }
     }
 
+    /// Changes `settings.json` and nothing else: the file is read, changed
+    /// and written, whatever the settings of this session are. A file that
+    /// cannot be read as settings is left alone.
+    pub fn change_file(change: impl FnOnce(&mut Settings)) -> Result<(), String> {
+        let path = path().ok_or("no configuration directory")?;
+        let say = |err: std::io::Error| format!("{}:\n{err}", path.display());
+        let mut settings = match std::fs::read_to_string(&path) {
+            Ok(json) => Self::parse(&json).map_err(|err| format!("{}:\n{err}", path.display()))?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(err) => return Err(say(err)),
+        };
+        change(&mut settings);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(say)?;
+        }
+        std::fs::write(&path, settings.to_json()).map_err(say)
+    }
+
     /// Makes sure `settings.json` exists, writing one with the defaults if
     /// it does not, and returns where it is.
     pub fn ensure_file() -> std::io::Result<PathBuf> {
@@ -258,6 +289,14 @@ mod tests {
         assert_eq!(settings.colors.background, "#000000");
         assert_eq!(settings.colors.foreground, Colors::default().foreground);
         assert!(settings.copy_on_select);
+    }
+
+    #[test]
+    fn the_agent_is_off_until_it_is_asked_for() {
+        assert!(!Settings::default().agent);
+        let settings = Settings::parse(r#"{"agent": true, "agent_keys": ["~/.ssh/id_ed25519"], "agent_yubikey": true}"#).unwrap();
+        assert!(settings.agent && settings.agent_yubikey);
+        assert_eq!(settings.agent_keys, ["~/.ssh/id_ed25519"]);
     }
 
     #[test]

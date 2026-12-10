@@ -50,9 +50,48 @@ or as a file. Animation, Unicode placeholders and pictures under or over
 text are not. Programs that only look at `TERM` to decide do not see that
 rosh shows pictures; most ask the terminal.
 
+## Keys
+
+With Keys > ssh Agent ticked (`"agent": true` in `settings.json`), rosh is
+an ssh agent for the programs in its tabs: `ssh`, `git` and `wosh` there
+sign with the keys rosh holds. Each tab gets `SSH_AUTH_SOCK` (a socket only
+the user can reach; a named pipe on Windows, which OpenSSH for Windows
+understands). An agent that was running before is not asked any more in
+the tabs. The keys are gone when rosh quits.
+
+The menu entry switches the agent at once and writes the setting. A tab
+that was open before the agent was first switched on does not know of it:
+open a new one.
+
+* **Key files.** Every private key in `~/.ssh` is the agent's, also one
+  that is made while rosh runs. `agent_keys` in `settings.json` names the
+  files instead, if only some are wanted or they are elsewhere. Keys in
+  the OpenSSH format are understood (`ssh-keygen -p -f FILE` rewrites an
+  older one). The passphrase of an encrypted one is asked for in the window when ssh
+  first wants a signature with it, not when rosh starts. Keys > Unlock Keys
+  asks at once, and Keys > Lock Keys forgets the opened keys and every
+  passphrase and PIN.
+* **YubiKey.** Keys > Use YubiKey (`"agent_yubikey": true`) adds the key in slot 9a of the PIV
+  applet (`ykman piv keys generate 9a ...` makes one). The key stays in the
+  YubiKey; rosh asks for the PIN, and the YubiKey for a touch if the key
+  wants one. P-256, P-384 and RSA 2048. On Linux this needs `pcscd`.
+* **Secure Enclave** (macOS). Keys > Create Secure Enclave Key makes a
+  P-256 key that cannot leave the Mac and puts its public half on the
+  clipboard. Every signature asks for Touch ID or the password. Keys >
+  Delete Secure Enclave Key destroys it.
+* **Touch ID for passphrases** (macOS). Keys > Save Passphrases with
+  Touch ID asks for the passphrase of each key file once and stores it
+  encrypted by a key of the Secure Enclave. From then on Touch ID opens the
+  key file. Keys > Forget Saved Passphrases removes them.
+
+Keys > Copy Public Keys puts every key's line for `authorized_keys` on the
+clipboard. The agent only lists keys and signs: `ssh-add` cannot add to it.
+Keys of FIDO2 authenticators (`sk-...`) and certificates are not supported.
+What the Secure Enclave needs is kept in `keys` next to `settings.json`.
+
 ## Menus
 
-File, Edit and View: in the bar at the top of the window on Windows and
+File, Edit, View and Keys: in the bar at the top of the window on Windows and
 Linux, at the top of the screen on macOS. File has the tabs, the
 recordings and `settings.json`. View switches the minimap and the text
 effects and changes the text size, for the session only.
@@ -76,6 +115,9 @@ none, and opens it. It is read when rosh starts.
   "ctrl_copy_paste": true,
   "scrollback": 100000,
   "record": false,
+  "agent": true,
+  "agent_keys": [],
+  "agent_yubikey": false,
   "colors": { "background": "#101317" }
 }
 ```
@@ -95,7 +137,9 @@ Needs a Rust toolchain ([rustup](https://rustup.rs)).
 * macOS: Xcode command line tools (`xcode-select --install`). GPUI compiles
   Metal shaders at build time, which may need the full Xcode.
 * Linux: a C++ compiler, `pkg-config` and the development packages listed
-  in `.github/workflows/ci.yml`.
+  in `.github/workflows/ci.yml`. `libpcsclite` is for the YubiKey, to build
+  and to run; `cargo build --release --no-default-features` leaves the
+  YubiKey out and does not need it.
 
 ## Icon and packaging
 

@@ -14,17 +14,38 @@ parking_lot = "0.12"
 portable-pty = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The ssh agent (src/agent.rs): key files, and the PIV applet of a YubiKey.
+signature = "3"
+ssh-key = { version = "0.7.0", features = ["encryption", "ed25519", "rsa", "p256", "p384", "p521"] }
+yubikey = { version = "0.8.0", optional = true }
+zeroize = "1.9.2"
+
+# The tests make keys, which takes random numbers.
+[dev-dependencies]
+ssh-key = { version = "0.7.0", features = ["getrandom"] }
 
 # Compile the Metal shaders when the program starts, so that a build needs
 # only the Xcode command line tools and not the full Xcode.
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+# Keys in the Secure Enclave (src/enclave.rs).
+core-foundation = "0.10"
 
 # Puts the icon and the version details into rosh.exe (see build.rs).
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
 
+# The agent's named pipe.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Pipes", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_IO"] }
+
 # xattr 0.2.3 (wanted by gpui's zed-async-tar) does not compile on Linux
 # with libc 0.2.190 and later; see vendor/README.md.
 [patch.crates-io]
 xattr = { path = "vendor/xattr" }
+
+[features]
+default = ["yubikey"]
+# The agent can sign with a YubiKey. On Linux this needs libpcsclite, to
+# build (libpcsclite-dev) and to run; --no-default-features leaves it out.
+yubikey = ["dep:yubikey"]
